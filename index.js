@@ -1,0 +1,519 @@
+/**
+ * OmniVoice TTS — host half.
+ *
+ * Responsibilities:
+ *   1. Keep a local OmniVoice bridge process (tts_bridge.py) alive on demand.
+ *   2. Watch committed assistant messages and speak the *final answer* text,
+ *      never the reasoning/thinking blocks.
+ *   3. Serve a tiny same-origin HTTP API for the browser half, so the client
+ *      needs no CORS, no extra port and no session-event access.
+ *
+ * The browser half (client.js) only draws the speaker toggle and plays what
+ * this half queues.
+ */
+import { readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import http from 'node:http'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const CONFIG_PATH = path.join(HERE, 'config.json')
+const BRIDGE_PATH = path.join(HERE, 'tts_bridge.py')
+
+const DEFAULTS = {
+  pythonExe: '',
+  projectDir: '',
+  bridgeHost: '127.0.0.1',
+  bridgePort: 8712,
+  autoStartBridge: true,
+  bridgeStartTimeoutMs: 120000,
+  enabledByDefault: true,
+  maxChars: 600,
+  minChars: 2,
+  // Speech segmentation: two short pieces get audio flowing in ~2 s, then the
+  // remainder follows while those play. Sized for the 600-char budget.
+  segmentFirstChars: 60,
+  segmentSecondChars: 120,
+  segmentChars: 400,
+  segmentMinChars: 40,
+  speakOnlyFinalAnswer: true,
+  stateFile: 'state.json',
+  debugLog: '',
+}
+
+const ROUTE_PREFIX = '/omnivoice-tts'
+
+function loadConfig(overrides) {
+  let fileConfig = {}
+  try {
+    fileConfig = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
+  } catch (error) {
+    // A missing/broken config must not take the whole GUI down.
+    fileConfig = {}
+  }
+  const merged = { ...DEFAULTS, ...stripComments(fileConfig), ...stripComments(overrides || {}) }
+  merged.bridgeHost = merged.bridgeHost || '127.0.0.1'
+  merged.bridgePort = Number(merged.bridgePort) || 8712
+  merged.stateFile = path.isAbsolute(merged.stateFile)
+    ? merged.stateFile
+    : path.join(HERE, merged.stateFile)
+  return merged
+}
+
+function stripComments(object) {
+  const out = {}
+  for (const [key, value] of Object.entries(object)) {
+    if (!key.startsWith('_')) out[key] = value
+  }
+  return out
+}
+
+/** Minimal HTTP client: avoids depending on a particular fetch implementation. */
+function request(url, { method = 'GET', body = null, timeout = 120000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let target
+    try {
+      target = new URL(url)
+    } catch (error) {
+      reject(error)
+      return
+    }
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: target.pathname + target.search,
+        method,
+        headers: body
+          ? { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) }
+          : {},
+      },
+      (res) => {
+        const chunks = []
+        res.on('data', (chunk) => chunks.push(chunk))
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }))
+      },
+    )
+    req.on('error', reject)
+    req.setTimeout(timeout, () => req.destroy(new Error('request timeout')))
+    if (body) req.write(body)
+    req.end()
+  })
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * Pull the speakable text out of a committed assistant message.
+ *
+ * OmniVoice should read the conclusion, not the model's reasoning, so only
+ * `text` content blocks are joined. A message that also carries tool calls is
+ * an intermediate step ("let me check …"), not the answer, and is skipped.
+ */
+function extractSpeakable(message, onlyFinal) {
+  const blocks = Array.isArray(message?.content) ? message.content : []
+  const texts = []
+  let hasToolCall = false
+  let hasReasoning = false
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue
+    if (block.type === 'tool-call' || block.type === 'tool_call') hasToolCall = true
+    else if (block.type === 'reasoning' || block.type === 'thinking') hasReasoning = true
+    else if (block.type === 'text' && typeof block.text === 'string') texts.push(block.text)
+  }
+  if (onlyFinal && hasToolCall) return { text: '', skipped: 'tool-call step' }
+  const text = texts.join('\n').trim()
+  return { text, hasReasoning }
+}
+
+// ---------------------------------------------------------------- splitting
+const SEG_BREAKS = ['。', '！', '？', '\n', '.', '!', '?']
+
+/** Cut at the last sentence break inside the window, unless it is too early. */
+function cutAtBoundary(text, limit, ratio) {
+  if (text.length <= limit) return text
+  const window = text.slice(0, limit)
+  let best = 0
+  for (const brk of SEG_BREAKS) {
+    const at = window.lastIndexOf(brk)
+    if (at < 0) continue
+    const end = at + 1
+    if ((brk === '.' || brk === '!' || brk === '?') && end < window.length && !/\s/.test(window[end])) {
+      continue // 1.5 / a.txt 里的点不算句末
+    }
+    if (end > best) best = end
+  }
+  return best && best >= limit * ratio ? window.slice(0, best) : window
+}
+
+/**
+ * Split one answer into 2-3 pieces so playback can start almost immediately.
+ *
+ * Targets are deliberately uneven: a very short first piece (~60 chars ≈ 12 s
+ * of speech, ~2 s to make) gets sound flowing, a short second piece keeps the
+ * gap filled, and the remainder becomes the last piece — its generation is
+ * hidden behind the playback of the first two.
+ */
+export function splitForSpeech(text, cfg = {}) {
+  const body = String(text || '').trim()
+  if (!body) return []
+  const maxChars = Number(cfg.maxChars || 600)
+  const firstChars = Math.max(20, Number(cfg.segmentFirstChars || 60))
+  const secondChars = Math.max(20, Number(cfg.segmentSecondChars || 120))
+  const restChars = Math.max(20, Number(cfg.segmentChars || 400))
+  const minChars = Math.max(1, Number(cfg.segmentMinChars || 40))
+
+  const capped = cutAtBoundary(body, maxChars, 0.6)
+  if (capped.length <= firstChars + minChars) return [capped]
+
+  const segments = []
+  let pos = 0
+  while (pos < capped.length) {
+    const target =
+      segments.length === 0 ? firstChars : segments.length === 1 ? secondChars : restChars
+    const remaining = capped.length - pos
+    // Fold a slightly oversized tail into the last piece instead of emitting a
+    // tiny extra segment (e.g. 400 + a 50-char leftover would become 450).
+    if (remaining <= Math.max(target + minChars, Math.round(target * 1.25))) {
+      segments.push(capped.slice(pos).trim())
+      break
+    }
+    const piece = cutAtBoundary(capped.slice(pos), target, 0.5)
+    segments.push(piece.trim())
+    pos += piece.length
+  }
+  return segments.filter((s) => s.length > 0)
+}
+
+export function apply(ctx, config) {
+  const cfg = loadConfig(config)
+  const base = `http://${cfg.bridgeHost}:${cfg.bridgePort}`
+  const log = (...args) => {
+    try {
+      ctx.logger?.info?.('[omnivoice-tts]', ...args)
+    } catch {
+      /* logger shape varies across loads */
+    }
+  }
+
+  // ---------------------------------------------------------------- state
+  let enabled = cfg.enabledByDefault !== false
+  try {
+    const saved = JSON.parse(readFileSync(cfg.stateFile, 'utf8'))
+    if (typeof saved.enabled === 'boolean') enabled = saved.enabled
+  } catch {
+    /* first run: keep the default */
+  }
+  const saveState = () => {
+    try {
+      writeFileSync(cfg.stateFile, JSON.stringify({ enabled }, null, 2), 'utf8')
+    } catch (error) {
+      log('cannot persist state:', error.message)
+    }
+  }
+
+  let child = null
+  // Monotonic, remount-proof ids: a plugin reload must not rewind the counter,
+  // otherwise an open page keeps polling with a `since` above every new id and
+  // silently stops playing.
+  let lastIssued = 0
+  const nextId = () => (lastIssued = Math.max(Date.now(), lastIssued + 1))
+  let lastQueuedText = ''
+  const utterances = new Map() // id -> { buffer, text, lang, duration, at }
+  const seen = new Set() // message ids already handled
+  const pendingTurns = new Map() // turn key -> { text, timer }
+
+  // ---------------------------------------------------------------- bridge
+  async function health(timeout = 1500) {
+    try {
+      const res = await request(base + '/health', { timeout })
+      return res.status === 200
+    } catch {
+      return false
+    }
+  }
+
+  async function startBridge() {
+    if (!cfg.autoStartBridge) return false
+    if (!cfg.pythonExe || !existsSync(cfg.pythonExe)) {
+      log('pythonExe not found, bridge not started:', cfg.pythonExe)
+      return false
+    }
+    log('starting bridge:', cfg.pythonExe, BRIDGE_PATH)
+    child = spawn(cfg.pythonExe, [BRIDGE_PATH, '--config', CONFIG_PATH], {
+      cwd: HERE,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    child.on('exit', (code) => {
+      log('bridge exited with code', code)
+      child = null
+    })
+    const deadline = Date.now() + Number(cfg.bridgeStartTimeoutMs || 120000)
+    while (Date.now() < deadline) {
+      if (await health(1000)) return true
+      await sleep(400)
+    }
+    return false
+  }
+
+  async function ensureBridge() {
+    if (await health()) return true
+    return startBridge()
+  }
+
+  async function synth(text) {
+    if (!(await ensureBridge())) throw new Error('TTS bridge is not reachable')
+    const res = await request(base + '/synth', {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+      timeout: 300000,
+    })
+    if (res.status !== 200) {
+      let detail = res.body.toString('utf8').slice(0, 400)
+      throw new Error(`bridge returned ${res.status}: ${detail}`)
+    }
+    return {
+      audio: res.body,
+      lang: res.headers['x-tts-language'] || '',
+      duration: Number(res.headers['x-tts-duration'] || 0),
+    }
+  }
+
+  // ---------------------------------------------------------------- queue
+  // Speech is generated in 2-3 segments instead of one piece: the first short
+  // segment starts playing quickly, and the remaining ones are synthesized
+  // while it plays. Segments are generated strictly in order so playback never
+  // jumps ahead.
+  let groupSeq = 0
+  let activeGroup = 0
+
+  async function speakText(text, meta = '', source = '') {
+    const trimmed = String(text || '').trim()
+    if (trimmed.length < Number(cfg.minChars || 2)) return null
+    if (trimmed === lastQueuedText) return null // the same answer twice in a row
+    lastQueuedText = trimmed
+
+    const segments = splitForSpeech(trimmed, cfg)
+    const group = ++groupSeq
+    activeGroup = group // a newer message supersedes anything still being made
+
+    for (let index = 0; index < segments.length; index += 1) {
+      if (group !== activeGroup) return null // superseded while synthesizing
+      let result
+      try {
+        result = await synth(segments[index])
+      } catch (error) {
+        log('synth failed:', error.message)
+        return null
+      }
+      if (group !== activeGroup) return null
+      const id = nextId()
+      utterances.set(id, {
+        buffer: result.audio,
+        text: segments[index],
+        lang: result.lang,
+        duration: result.duration,
+        group,
+        index,
+        total: segments.length,
+        source,
+        at: Date.now(),
+      })
+      while (utterances.size > 12) utterances.delete(utterances.keys().next().value)
+      log(
+        `queued #${id} seg ${index + 1}/${segments.length} ${result.lang} ` +
+          `${result.duration.toFixed(2)}s (${meta}${source ? `, ${source}` : ''})`,
+      )
+    }
+    return group
+  }
+
+  // ------------------------------------------------- session event watch
+  // One turn usually commits several assistant messages (narration steps plus
+  // the answer). Reading each one aloud is noisy, so text is accumulated per
+  // turn and spoken only after the turn has been quiet for a moment.
+  const TURN_QUIET_MS = Number(cfg.turnQuietMs || 2500)
+
+  const sessionKey = (session) => String(session?.id ?? session?.sessionId ?? 'unknown')
+
+  function flushTurn(key) {
+    const entry = pendingTurns.get(key)
+    if (!entry) return
+    pendingTurns.delete(key)
+    const text = entry.text.trim()
+    if (text) speakText(text, `turn ${key}`, entry.source || '')
+  }
+
+  function scheduleTurn(key, entry) {
+    if (entry.timer) clearTimeout(entry.timer)
+    entry.timer = setTimeout(() => flushTurn(key), TURN_QUIET_MS)
+    pendingTurns.set(key, entry)
+  }
+
+  const onSessionEvent = (session, event) => {
+    try {
+      if (!enabled) return
+      const type = event?.type
+      if (type !== 'assistant/message') return
+
+      const data = event.data || {}
+      const message = data.message || event.message
+      if (!message) return
+      const messageId = message.id || `seq-${event.seq}`
+      if (seen.has(messageId)) return
+
+      // Only `text` blocks are spoken: reasoning/thinking blocks never are.
+      // speakOnlyFinalAnswer=false also speaks the narration that accompanies
+      // tool calls, so the listener can follow progress instead of waiting for
+      // the final answer.
+      const { text } = extractSpeakable(message, cfg.speakOnlyFinalAnswer !== false)
+      if (!text) return
+      seen.add(messageId)
+
+      // turnQuietMs <= 0 disables coalescing: speak each message right away.
+      if (!(TURN_QUIET_MS > 0)) {
+        speakText(text, 'assistant message', sessionKey(session))
+        return
+      }
+
+      const turnKey = `${sessionKey(session)}:${data.turn ?? '0'}`
+      const entry = pendingTurns.get(turnKey) || { text: '', timer: null, source: sessionKey(session) }
+      entry.text = entry.text ? `${entry.text}\n${text}` : text
+      scheduleTurn(turnKey, entry)
+    } catch (error) {
+      log('session/event handler failed:', error.message)
+    }
+  }
+
+  ctx.on('session/event', onSessionEvent)
+
+  // ---------------------------------------------------------------- routes
+  ctx.inject(['webServer'], (webCtx) => {
+    const register = (routePath, handler, kind = 'exact') =>
+      webCtx.effect(() =>
+        webCtx.webServer.register({
+          kind,
+          path: routePath,
+          handler,
+        }),
+      )
+
+    const sendJson = (res, code, payload) => {
+      const body = Buffer.from(JSON.stringify(payload), 'utf8')
+      res.writeHead(code, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': body.length,
+        'cache-control': 'no-store',
+      })
+      res.end(body)
+    }
+
+    const readBody = (req) =>
+      new Promise((resolve) => {
+        const chunks = []
+        req.on('data', (chunk) => chunks.push(chunk))
+        req.on('end', () => {
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'))
+          } catch {
+            resolve({})
+          }
+        })
+      })
+
+    register(`${ROUTE_PREFIX}/state`, async (req, res) => {
+      const reachable = await health(800)
+      sendJson(res, 200, {
+        enabled,
+        bridgeReachable: reachable,
+        pending: utterances.size,
+        lastId: lastIssued,
+      })
+    })
+
+    register(`${ROUTE_PREFIX}/toggle`, async (req, res) => {
+      const payload = await readBody(req)
+      if (typeof payload.enabled === 'boolean') enabled = payload.enabled
+      else enabled = !enabled
+      saveState()
+      if (enabled) ensureBridge().catch(() => {})
+      sendJson(res, 200, { enabled })
+    })
+
+    // The client polls this with the last id it played.
+    register(`${ROUTE_PREFIX}/next`, (req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      const since = Number(url.searchParams.get('since') || 0)
+      const ids = [...utterances.keys()].filter((id) => id > since).sort((a, b) => a - b)
+      if (ids.length === 0) {
+        sendJson(res, 200, { id: 0 })
+        return
+      }
+      const id = ids[0]
+      const item = utterances.get(id)
+      sendJson(res, 200, {
+        id,
+        url: `${ROUTE_PREFIX}/audio/${id}`,
+        language: item.lang,
+        duration: Number(item.duration.toFixed(2)),
+        chars: item.text.length,
+        // Which channel produced it; the browser preempts only within one.
+        source: item.source || '',
+        // Segments of one answer share a group and play in order; a newer
+        // group supersedes the old one.
+        group: item.group || 0,
+        index: item.index || 0,
+        total: item.total || 1,
+      })
+    })
+
+    register(`${ROUTE_PREFIX}/audio`, (req, res) => {
+      // Prefix route: `/omnivoice-tts/audio/<id>` (prefix matching appends '/')
+      const match = /\/audio\/(\d+)/.exec(req.url || '')
+      const item = match ? utterances.get(Number(match[1])) : null
+      if (!item) {
+        res.writeHead(404)
+        res.end('not found')
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'audio/wav',
+        'content-length': item.buffer.length,
+        'cache-control': 'no-store',
+      })
+      res.end(item.buffer)
+    }, 'prefix')
+
+    // Manual trigger, handy for testing the pipeline from a shell.
+    register(`${ROUTE_PREFIX}/speak`, async (req, res) => {
+      const payload = await readBody(req)
+      const group = await speakText(payload.text || '', 'manual', payload.source || '')
+      sendJson(res, 200, { id: group || 0, group: group || 0 })
+    })
+
+    log('routes registered under', ROUTE_PREFIX)
+  })
+
+  // Warm the model in the background when speech is on at boot, so the first
+  // answer is not delayed by a 7 s load.
+  if (enabled) ensureBridge().catch(() => {})
+
+  ctx.effect(() => () => {
+    for (const entry of pendingTurns.values()) {
+      if (entry.timer) clearTimeout(entry.timer)
+    }
+    pendingTurns.clear()
+    if (child) {
+      try {
+        child.kill()
+      } catch {
+        /* already gone */
+      }
+      child = null
+    }
+  })
+}
+
+export const name = 'omnivoice-tts'

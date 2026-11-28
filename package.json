@@ -1,0 +1,40 @@
+{
+  "name": "omnivoice-tts",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Read the assistant's final answer aloud with a local OmniVoice TTS server; adds a speaker toggle to the composer.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "tts_bridge.py",
+    "speak.py",
+    "朗读.bat",
+    "config.example.json",
+    "cordis.patch.yml",
+    "README.md",
+    "AGENTS.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.0.4"
+  }
+}

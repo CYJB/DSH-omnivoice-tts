@@ -1,0 +1,11 @@
+# OmniVoice TTS bundle patch layer.
+#
+# One host row mounts `index.js`, which owns the local TTS bridge process and
+# the same-origin /omnivoice-tts/* routes; the browser half ships through
+# `exports["./client"]` and draws the speaker toggle in the composer dock.
+#
+# Paths live in config.json next to this file. Any key here overrides it.
+
+- insert:
+    - id: omnivoice-tts
+      name: 'omnivoice-tts'
