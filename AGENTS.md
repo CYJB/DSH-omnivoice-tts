@@ -153,7 +153,7 @@ wav 字节 → Host 队列 → 浏览器 blob 播放
 | `index.js` | Host 半：事件监听、切段、路由、桥生命周期（导出 `splitForSpeech` 便于单测） |
 | `client.js` | 浏览器半：按钮 + 轮询 + blob 播放 + 顶掉/续播/渠道规则 |
 | `tts_bridge.py` | 常驻 TTS 服务（HTTP + OmniVoice + 文本管线） |
-| `speak.py` | 命令行工具（可自动拉起桥、可播放） |
+| `speak.py` | 命令行工具：文本或 `.txt` 文件 → wav/播放；长文按句分段（`--chunk`，默认 400 字），播放模式预取 2 段边播边合成，写文件模式用标准库 `wave` 拼接 |
 | `朗读.bat` | `speak.py` 的批处理外壳（纯 ASCII） |
 | `config.json` | 全部路径与参数 |
 | `state.json` | 开关状态（Host 写入） |

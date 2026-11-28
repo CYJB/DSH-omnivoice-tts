@@ -6,9 +6,14 @@ REM  OmniVoice local reading tool
 REM
 REM   usage:
 REM     speak.bat "TEXT"                 -> synthesize and PLAY
+REM     speak.bat book.txt               -> read a whole .txt (auto split, play)
+REM     speak.bat book.txt -o book.wav   -> concatenate a whole .txt into one wav
 REM     speak.bat "TEXT" -o out.wav      -> write a wav only (no playback)
 REM     speak.bat "TEXT" --voice NAME    -> pick a voice
 REM     speak.bat --list                 -> list available voices
+REM
+REM   Long text is split at sentence boundaries (400 chars per chunk by
+REM   default, override with --chunk N) and spoken while the rest synthesizes.
 REM
 REM   Needs a Python 3.8+ on PATH, or set OMNIVOICE_PYTHON to the venv
 REM   python (see config.json "pythonExe"). speak.py itself only uses the
@@ -33,7 +38,7 @@ if not exist "%ROOT%config.json" (
 if "%~1"=="" (
   "%PY%" "%ROOT%speak.py" --list
   echo.
-  echo usage: speak.bat "TEXT" [-o out.wav] [--voice NAME] [--speed 1.2]
+  echo usage: speak.bat "TEXT" or book.txt [-o out.wav] [--voice NAME] [--speed 1.2] [--chunk 400]
   pause
   exit /b 0
 )
