@@ -37,6 +37,10 @@ const DEFAULTS = {
   segmentSecondChars: 120,
   segmentChars: 400,
   segmentMinChars: 40,
+
+  // Truncation tail (the bridge honours the same two keys).
+  clipSuffix: '……后续内容省略。',
+  clipSuffixMode: 'always',
   speakOnlyFinalAnswer: true,
   stateFile: 'state.json',
   debugLog: '',
@@ -130,9 +134,13 @@ function extractSpeakable(message, onlyFinal) {
 // ---------------------------------------------------------------- splitting
 const SEG_BREAKS = ['。', '！', '？', '\n', '.', '!', '?']
 
-/** Cut at the last sentence break inside the window, unless it is too early. */
+/**
+ * Cut at the last sentence break inside the window, unless it is too early.
+ * Returns the kept text plus whether the cut landed on a clean boundary — the
+ * caller needs that to decide if the "rest omitted" tail is required.
+ */
 function cutAtBoundary(text, limit, ratio) {
-  if (text.length <= limit) return text
+  if (text.length <= limit) return { text, atBoundary: true }
   const window = text.slice(0, limit)
   let best = 0
   for (const brk of SEG_BREAKS) {
@@ -144,7 +152,23 @@ function cutAtBoundary(text, limit, ratio) {
     }
     if (end > best) best = end
   }
-  return best && best >= limit * ratio ? window.slice(0, best) : window
+  if (best && best >= limit * ratio) return { text: window.slice(0, best), atBoundary: true }
+  return { text: window, atBoundary: false }
+}
+
+const KANA_RE = /[\u3040-\u309F\u30A0-\u30FF]/
+const HAN_RE = /[\u4E00-\u9FFF\u3400-\u4DBF]/
+
+/** Spoken tail for a truncated read; accepts a string or a per-language map. */
+function clipSuffixFor(cfg, text) {
+  const raw = cfg.clipSuffix
+  if (!raw) return ''
+  if (typeof raw === 'string') return raw
+  if (typeof raw === 'object') {
+    const lang = KANA_RE.test(text) ? 'ja' : HAN_RE.test(text) ? 'zh' : 'en'
+    return raw[lang] || raw.default || ''
+  }
+  return ''
 }
 
 /**
@@ -164,9 +188,26 @@ export function splitForSpeech(text, cfg = {}) {
   const restChars = Math.max(20, Number(cfg.segmentChars || 400))
   const minChars = Math.max(1, Number(cfg.segmentMinChars || 40))
 
-  const capped = cutAtBoundary(body, maxChars, 0.6)
-  if (capped.length <= firstChars + minChars) return [capped]
+  const cut = cutAtBoundary(body, maxChars, 0.6)
+  const capped = cut.text
+  const truncated = capped.length < body.length
+  const segments =
+    capped.length <= firstChars + minChars ? [capped] : splitIntoSegments(capped, firstChars, secondChars, restChars, minChars)
 
+  // Whatever got dropped must be announced, or the listener cannot tell a short
+  // answer from a cut-off one. clipSuffixMode=always marks every truncation;
+  // hard marks only abrupt cuts.
+  if (truncated) {
+    const always = String(cfg.clipSuffixMode || 'always').toLowerCase() !== 'hard'
+    if (cut.atBoundary ? always : true) {
+      const suffix = clipSuffixFor(cfg, capped)
+      if (suffix && segments.length > 0) segments[segments.length - 1] += suffix
+    }
+  }
+  return segments
+}
+
+function splitIntoSegments(capped, firstChars, secondChars, restChars, minChars) {
   const segments = []
   let pos = 0
   while (pos < capped.length) {
@@ -179,11 +220,11 @@ export function splitForSpeech(text, cfg = {}) {
       segments.push(capped.slice(pos).trim())
       break
     }
-    const piece = cutAtBoundary(capped.slice(pos), target, 0.5)
+    const piece = cutAtBoundary(capped.slice(pos), target, 0.5).text
     segments.push(piece.trim())
     pos += piece.length
   }
-  return segments.filter((s) => s.length > 0)
+  return segments
 }
 
 export function apply(ctx, config) {

@@ -1,42 +1,34 @@
 {
   "_comment": "Copy this file to config.json and fill in your own paths. config.json is git-ignored so local paths never get committed. Every key is optional except pythonExe/projectDir/voices.",
-
   "pythonExe": "D:\\path\\to\\OmniVoice\\.venv\\Scripts\\python.exe",
   "projectDir": "D:\\path\\to\\OmniVoice",
-
   "bridgeHost": "127.0.0.1",
   "bridgePort": 8712,
   "autoStartBridge": true,
   "bridgeStartTimeoutMs": 120000,
-
   "model": "k2-fsa/OmniVoice",
   "device": "cuda:0",
   "numStep": 32,
   "speed": 1.0,
-
   "voiceDir": "voices",
   "voices": {
     "zh": "<voice-zh>",
     "ja": "<voice-ja>",
     "default": "<voice-zh>"
   },
-
   "enabledByDefault": true,
   "maxChars": 600,
   "minChars": 2,
   "speakOnlyFinalAnswer": false,
   "turnQuietMs": 0,
-
   "stripMarkdown": true,
   "skipCodeBlocks": true,
   "clipAtSentenceRatio": 0.6,
   "clipSuffix": "……后续内容省略。",
-  "clipSuffixMode": "hard",
-
+  "clipSuffixMode": "always",
   "segmentFirstChars": 60,
   "segmentSecondChars": 120,
   "segmentChars": 400,
   "segmentMinChars": 40,
-
   "stateFile": "state.json"
 }

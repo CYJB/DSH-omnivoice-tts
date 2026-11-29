@@ -66,7 +66,7 @@ DEFAULTS = {
     "skipCodeBlocks": True,
     "clipAtSentenceRatio": 0.6,
     "clipSuffix": "……后续内容省略。",
-    "clipSuffixMode": "hard",
+    "clipSuffixMode": "always",
 }
 
 # Re-read on every config change.

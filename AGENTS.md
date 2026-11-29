@@ -55,7 +55,8 @@ wav 字节 → Host 队列 → 浏览器 blob 播放
    ``` 围起来的块按 `skipCodeBlocks` 整块丢弃。
 2. `clip_text`：超过 `maxChars` 时在窗口内找最后一个句号/换行/英文句末；
    仅当它能保住 `clipAtSentenceRatio`（默认 0.6）预算才在那里截，否则硬截；
-   硬截时追加 `clipSuffix`（`clipSuffixMode=hard` 仅硬截，`always` 所有截断）。
+   被截断时追加 `clipSuffix`（默认 `clipSuffixMode=always`：任何截断都提示；设为 `hard` 则只在硬截时提示）。
+  **注意沿用关系**：这个截断现在发生在 **Host 的 `splitForSpeech`**（分段 ≤450 字，桥不会再触发 clip），所以 Host 侧也必须走同样的提示逻辑，否则提示会丢。
    > 历史 bug：旧实现无条件截到窗口内最后一个句号，"一句结论 + 一堆列表"会只念开头一句
    > （654 字 → 25 字，3%）。现为 596 字（91%）。
 3. `guess_language`：假名→ja，谚文→ko，汉字→zh，否则 en；据此查 `voices` 映射选音色。
