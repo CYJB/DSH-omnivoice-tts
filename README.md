@@ -95,6 +95,7 @@ open("out.wav", "wb").write(wav)
 | 分段的三档长度 | `segmentFirstChars`、`segmentSecondChars`、`segmentChars` |
 | 过程消息也念 / 只听结论 | `speakOnlyFinalAnswer`、`turnQuietMs` |
 | 不念代码块 / 剥 Markdown | `skipCodeBlocks`、`stripMarkdown` |
+| 输出音量（把各音色拉齐） | `loudnessTarget`（dBFS，负值开启）、`loudnessPeakCeiling` |
 
 生效时机分三种：
 
@@ -139,6 +140,9 @@ open("out.wav", "wb").write(wav)
 
 **念的东西是旧的 / 声音落后于屏幕**
 正常行为：新内容会顶掉旧的。如果一直不更新，按 F5 刷新。
+
+**换音色后声音忽大忽小**
+不同参考音频的响度不同，输出会跟着变。把 `loudnessTarget` 设成 `-20` 就会统一拉到 −20 dBFS（设为 0 关闭）。
 
 **只想听最终结论，不想听过程**
 把 `speakOnlyFinalAnswer` 改成 `true`（或 `turnQuietMs` 改成 `2500`），然后重挂载插件行。

@@ -39,6 +39,8 @@ import argparse
 import io
 import json
 import os
+
+import numpy as np
 import re
 import sys
 import threading
@@ -67,13 +69,16 @@ DEFAULTS = {
     "clipAtSentenceRatio": 0.6,
     "clipSuffix": "……后续内容省略。",
     "clipSuffixMode": "always",
+    # 负值 = 目标 RMS(dBFS)；0 或正值 = 关闭归一化
+    "loudnessTarget": 0,
+    "loudnessPeakCeiling": -1.0,
 }
 
 # Re-read on every config change.
 HOT_KEYS = (
     "voices", "voiceDir", "numStep", "speed", "maxChars", "minChars",
     "stripMarkdown", "skipCodeBlocks", "clipAtSentenceRatio", "clipSuffix",
-    "clipSuffixMode",
+    "clipSuffixMode", "loudnessTarget", "loudnessPeakCeiling",
 )
 # Need a restart: they decide how the model/process is set up.
 COLD_KEYS = ("model", "device", "pythonExe", "bridgeHost", "bridgePort", "projectDir")
@@ -364,10 +369,32 @@ class TTS:
                 kwargs["voice_clone_prompt"] = prompt
             audio = model.generate(**kwargs)
 
-        wav = audio[0]
+        wav = np.asarray(audio[0], dtype=np.float32)
+        wav, gain_db = self._apply_loudness(wav)
         buf = io.BytesIO()
         sf.write(buf, wav, 24000, format="WAV", subtype="PCM_16")
-        return buf.getvalue(), lang, voice_name or "", len(wav) / 24000
+        return buf.getvalue(), lang, voice_name or "", len(wav) / 24000, gain_db
+
+    def _apply_loudness(self, wav):
+        """Normalise RMS to `loudnessTarget` dBFS, peaking under the ceiling.
+
+        Returns the scaled samples and the applied gain in dB (0 when off).
+        """
+        target = float(self.cfg.get("loudnessTarget") or 0)
+        if target >= 0 or wav.size == 0:
+            return wav, 0.0
+
+        rms = float(np.sqrt(np.mean(np.square(wav))))
+        if rms < 1e-6:
+            return wav, 0.0
+
+        gain = (10.0 ** (target / 20.0)) / rms
+        ceiling = float(self.cfg.get("loudnessPeakCeiling", -1.0))
+        if ceiling < 0:
+            peak = float(np.abs(wav).max())
+            if peak > 0:
+                gain = min(gain, (10.0 ** (ceiling / 20.0)) / peak)
+        return (wav * gain).astype(np.float32), 20.0 * np.log10(gain)
 
     def health(self) -> dict:
         self._maybe_reload()
@@ -391,6 +418,8 @@ class TTS:
             "clipAtSentenceRatio": self.cfg.get("clipAtSentenceRatio"),
             "clipSuffix": self.cfg.get("clipSuffix"),
             "clipSuffixMode": self.cfg.get("clipSuffixMode"),
+            "loudnessTarget": self.cfg.get("loudnessTarget"),
+            "loudnessPeakCeiling": self.cfg.get("loudnessPeakCeiling"),
             "configReloads": self.reload_count,
             "restartRequired": self.restart_required,
         }
@@ -420,7 +449,7 @@ def make_handler(tts: TTS):
             raw = self.rfile.read(length) if length else b"{}"
             return json.loads(raw.decode("utf-8") or "{}")
 
-        def _send_wav(self, data, lang, voice, dur, elapsed, chars):
+        def _send_wav(self, data, lang, voice, dur, elapsed, chars, gain_db=0.0):
             self.send_response(200)
             self.send_header("Content-Type", "audio/wav")
             self.send_header("Content-Length", str(len(data)))
@@ -432,6 +461,7 @@ def make_handler(tts: TTS):
             self.send_header("X-TTS-Elapsed", "%.2f" % elapsed)
             # Characters actually synthesized (after markdown strip + clip).
             self.send_header("X-TTS-Chars", str(chars))
+            self.send_header("X-TTS-Gain", "%.1f" % gain_db)
             self.end_headers()
             self.wfile.write(data)
 
@@ -496,7 +526,7 @@ def make_handler(tts: TTS):
             speed = payload.get("speed")
             t0 = time.time()
             try:
-                data, lang, voice, dur = tts.synth(
+                data, lang, voice, dur, gain_db = tts.synth(
                     text,
                     voice=payload.get("voice"),
                     speed=float(speed) if speed not in (None, "") else None,
@@ -506,7 +536,7 @@ def make_handler(tts: TTS):
                 self._json(500, {"ok": False, "error": str(exc),
                                  "trace": traceback.format_exc()[-1500:]})
                 return
-            self._send_wav(data, lang, voice, dur, time.time() - t0, len(text))
+            self._send_wav(data, lang, voice, dur, time.time() - t0, len(text), gain_db)
 
         def _handle_openai_speech(self):
             """OpenAI-compatible /v1/audio/speech.
@@ -539,7 +569,7 @@ def make_handler(tts: TTS):
 
             t0 = time.time()
             try:
-                data, lang, used, dur = tts.synth(
+                data, lang, used, dur, gain_db = tts.synth(
                     text,
                     voice=voice,
                     speed=float(speed) if speed not in (None, "") else None,
@@ -548,7 +578,7 @@ def make_handler(tts: TTS):
                 tts.load_error = str(exc)
                 self._json(500, {"error": {"message": str(exc), "type": "server_error"}})
                 return
-            self._send_wav(data, lang, used, dur, time.time() - t0, len(text))
+            self._send_wav(data, lang, used, dur, time.time() - t0, len(text), gain_db)
 
     return Handler
 

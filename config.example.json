@@ -30,5 +30,7 @@
   "segmentSecondChars": 120,
   "segmentChars": 400,
   "segmentMinChars": 40,
-  "stateFile": "state.json"
+  "stateFile": "state.json",
+  "loudnessTarget": 0,
+  "loudnessPeakCeiling": -1.0
 }

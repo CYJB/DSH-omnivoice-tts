@@ -60,7 +60,8 @@ wav 字节 → Host 队列 → 浏览器 blob 播放
    > 历史 bug：旧实现无条件截到窗口内最后一个句号，"一句结论 + 一堆列表"会只念开头一句
    > （654 字 → 25 字，3%）。现为 596 字（91%）。
 3. `guess_language`：假名→ja，谚文→ko，汉字→zh，否则 en；据此查 `voices` 映射选音色。
-4. `model.generate`：内部还有一层自动分块（`audio_chunk_threshold=30s`、
+4. 响度归一化（可选）：`loudnessTarget < 0` 时把输出 RMS 拉到该 dBFS，并用 `loudnessPeakCeiling`（默认 −1 dBFS）限制峰值，避免削波；应用后的增益写进 `X-TTS-Gain` 响应头。**按段独立归一化**，所以一条答案内各段电平一致。
+5. `model.generate`：内部还有一层自动分块（`audio_chunk_threshold=30s`、
    `audio_chunk_duration=15s`），探针实测 500 字 → 7 块。对调用方透明。
 
 ## 四、分段与播放语义（Host + Client）
@@ -97,7 +98,7 @@ wav 字节 → Host 队列 → 浏览器 blob 播放
 
 | 类别 | 键 | 生效方式 |
 |---|---|---|
-| 桥热键 | `voices`、`voiceDir`、`numStep`、`speed`、`maxChars`、`minChars`、`stripMarkdown`、`skipCodeBlocks`、`clipAtSentenceRatio`、`clipSuffix`、`clipSuffixMode` | 下次请求（比对 config.json mtime） |
+| 桥热键 | `voices`、`voiceDir`、`numStep`、`speed`、`maxChars`、`minChars`、`stripMarkdown`、`skipCodeBlocks`、`clipAtSentenceRatio`、`clipSuffix`、`clipSuffixMode`、`loudnessTarget`、`loudnessPeakCeiling` | 下次请求（比对 config.json mtime） |
 | 桥冷键 | `model`、`device`、`pythonExe`、`bridgeHost`、`bridgePort`、`projectDir` | 重启桥；`/health.restartRequired` 会列出未生效项 |
 | Host 挂载时读 | `bridgePort`、`autoStartBridge`、`enabledByDefault`、`stateFile`、`speakOnlyFinalAnswer`、`turnQuietMs`、`minChars`、`segment*` | 禁用→启用插件行（`apply()` 重跑） |
 
