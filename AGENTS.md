@@ -48,6 +48,9 @@ wav 字节 → Host 队列 → 浏览器 blob 播放
 8. **音色 prompt 缓存按 mtime 失效**。`build_voices.py` 原地覆盖 `.pt`，只按路径缓存会一直用旧音色。
 9. **前端音频用 blob 播放**。直接流式拉 keep-alive 的 WAV 响应会被媒体栈截断。
 10. **`/next` 的 `chars` 是切段后的文本长度**，不是码点数；不要拿它推断时长。
+11. **`.bat` 里 `%ERRORLEVEL%` 不能写在 `( )` 块内**：整个块在解析时就把 `%ERRORLEVEL%`
+    展开成进入块之前的值，`exit /b %ERRORLEVEL%` 会返回上一次的旧值（实测本该 1 却返回 0）。
+    需要带退出码时用 `goto :label` 把调用挪出块，或用不带参数的 `exit /b`。
 
 ## 三、文本管线（桥内，顺序执行）
 
@@ -124,6 +127,9 @@ wav 字节 → Host 队列 → 浏览器 blob 播放
 | 桥热重载 | 改 `voices.zh` 同进程即时切换（`configReloads` 递增、PID 不变）；改 `device` → `restartRequired:["device"]` |
 | 独立接口 | `/synth` 与 `/v1/audio/speech` 均返回 wav；`voice=alloy` 回落；mp3 → 400 |
 | 命令行 | `speak.py` 合成到文件 5.48 s/2.96 s；桥杀掉后自动拉起 17.9 s（含加载） |
+| 目录模式 | `朗读.bat <dir>` → 每个 txt 生成同名 wav（实测 a.txt/b.txt → a.wav/b.wav，24 kHz 单声道）；子目录与非 `.txt` 忽略，空 txt 跳过并计数；不自动播放 |
+| 目录模式输出 | `-o out\` 写到 `out\`；重跑 `--skip-existing` 全部跳过；`-o nope.wav` 报错且退出码 1（原本误报 0，见第二节第 11 条） |
+| 目录模式分段 | 456 字 txt → 2 段拼接成 `d-long.wav`（97.3 s，24 kHz 单声道） |
 | 进程归属 | 插件拉起的桥父进程为 DSH 主进程；`speak.py` 拉起的是脱离子进程，共用同一实例 |
 | Markdown 剥离 | 强调/反引号/链接/表格竖线全清；代码块按开关丢弃 |
 | 截断修复 | 654 字列表文本：修复前送合成 25 字(3%) → 修复后 596 字(91%) |
@@ -155,8 +161,8 @@ wav 字节 → Host 队列 → 浏览器 blob 播放
 | `index.js` | Host 半：事件监听、切段、路由、桥生命周期（导出 `splitForSpeech` 便于单测） |
 | `client.js` | 浏览器半：按钮 + 轮询 + blob 播放 + 顶掉/续播/渠道规则 |
 | `tts_bridge.py` | 常驻 TTS 服务（HTTP + OmniVoice + 文本管线） |
-| `speak.py` | 命令行工具：文本或 `.txt` 文件 → wav/播放；长文按句分段（`--chunk`，默认 400 字），播放模式预取 2 段边播边合成，写文件模式用标准库 `wave` 拼接 |
-| `朗读.bat` | `speak.py` 的批处理外壳（纯 ASCII） |
+| `speak.py` | 命令行工具：文本 / `.txt` 文件 / **目录** → wav/播放；长文按句分段（`--chunk`，默认 400 字），播放模式预取 2 段边播边合成，写文件模式用标准库 `wave` 拼接。目录模式（`speak.py <dir>`）逐个 txt 生成同名 wav（默认同目录，`-o dir` 改输出目录），不递归、不自动播放、单个失败不中止 |
+| `朗读.bat` | `speak.py` 的批处理外壳（纯 ASCII）；入参是目录时透传且**不追加 `--play`** |
 | `config.json` | 全部路径与参数 |
 | `state.json` | 开关状态（Host 写入） |
 | `bridge.log` | 后台服务日志（`pythonw` 无窗口时唯一输出） |
