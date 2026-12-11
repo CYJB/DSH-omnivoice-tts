@@ -9,6 +9,8 @@ Roles:
 Endpoints (loopback only):
   GET  /health                  -> status, effective config, reload counters
   GET  /voices                  -> available voice names (*.pt in voiceDir)
+  GET  /normalize?text=...      -> traditional->simplified + 多音字 preview
+  POST /normalize {text}        -> same, JSON in/out (used before segmentation)
   POST /synth      {text, voice?, speed?}   -> audio/wav
   POST /v1/audio/speech  {input, voice?, speed?, response_format?}
                                 -> OpenAI-compatible TTS endpoint (wav)
@@ -17,6 +19,12 @@ Endpoints (loopback only):
 Text handling before synthesis:
   * Markdown syntax is stripped (`**`, backticks, list bullets, headings,
     table pipes, link syntax) so the speaker does not read formatting noise.
+  * Traditional Chinese is converted to simplified (`t2s.json`): the model's
+    Chinese front-end is tuned on simplified characters and gets traditional
+    ones wrong (發/髮, 乾/幹, 著).
+  * 多音字 corrections come from `pronunciation.json`, a word -> inline pinyin
+    table (e.g. 银行 -> 银HANG2: only the ambiguous character is annotated). Both tables live outside config.json and are
+    hot-reloaded by mtime; see text_norm.py for the formats.
   * Fenced code blocks are dropped by default (`skipCodeBlocks`): commands and
     paths are noise when spoken.
   * Text longer than `maxChars` is cut at a sentence boundary, but only when
@@ -26,9 +34,11 @@ Text handling before synthesis:
 
 Paths and tuning come from config.json beside this file (or --config).
 `voices`, `voiceDir`, `numStep`, `speed`, `maxChars`, `minChars`,
-`stripMarkdown`, `skipCodeBlocks` and `clipAtSentenceRatio` are re-read
-whenever config.json changes; `model`, `device`, `pythonExe`, `bridgeHost`
-and `bridgePort` need a restart (reported as `restartRequired`).
+`stripMarkdown`, `skipCodeBlocks`, `clipAtSentenceRatio`, `convertTraditional`,
+`t2sFile`, `pronunciationFile`, `clipSuffix`, `clipSuffixMode`, `loudnessTarget`
+and `loudnessPeakCeiling` are re-read whenever config.json changes; `model`,
+`device`, `pythonExe`, `bridgeHost` and `bridgePort` need a restart (reported as
+`restartRequired`).
 
 Usage:
   <venv>\Scripts\python.exe tts_bridge.py [--config config.json] [--port 8712]
@@ -47,9 +57,15 @@ import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+try:  # the normalisation layer is optional: a missing file must not kill TTS
+    from text_norm import TextNorm, language_for
+except Exception:  # pragma: no cover - defensive
+    TextNorm = None
+    language_for = None
 
 DEFAULTS = {
     "pythonExe": "",
@@ -66,6 +82,9 @@ DEFAULTS = {
     "minChars": 2,
     "stripMarkdown": True,
     "skipCodeBlocks": True,
+    "convertTraditional": True,
+    "t2sFile": "t2s.json",
+    "pronunciationFile": "pronunciation.json",
     "clipAtSentenceRatio": 0.6,
     "clipSuffix": "……后续内容省略。",
     "clipSuffixMode": "always",
@@ -79,6 +98,7 @@ HOT_KEYS = (
     "voices", "voiceDir", "numStep", "speed", "maxChars", "minChars",
     "stripMarkdown", "skipCodeBlocks", "clipAtSentenceRatio", "clipSuffix",
     "clipSuffixMode", "loudnessTarget", "loudnessPeakCeiling",
+    "convertTraditional", "t2sFile", "pronunciationFile",
 )
 # Need a restart: they decide how the model/process is set up.
 COLD_KEYS = ("model", "device", "pythonExe", "bridgeHost", "bridgePort", "projectDir")
@@ -121,7 +141,35 @@ def guess_language(text: str) -> str:
     return "en"
 
 
+def preferred_language(raw: str, prepared: str) -> str:
+    """Voice language for the prepared text, with the raw text as a fallback.
+
+    Inline pinyin replaces Han characters, so a segment that is a single
+    annotated word ends up as pure pinyin (``银行`` -> ``YIN2HANG2``). Judging
+    that alone would answer "en" and hand Chinese to the English voice; the raw
+    text tells us it is still Chinese.
+    """
+    if language_for is not None:
+        return language_for(raw, prepared)
+    return guess_language(prepared)
+
+
 # ---------------------------------------------------------------- text prep
+
+# Control characters (other than tab/newline/carriage return) never appear in
+# real prose; a file read as text with errors="replace" (a .epub, a .mobi, a
+# wav) is full of them plus U+FFFD. Speaking that costs a full model run and
+# produces 30 s of noise, so callers get a 400 instead.
+RE_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def looks_binary_text(text: str) -> bool:
+    if not text:
+        return False
+    if RE_CONTROL.search(text):
+        return True
+    return text.count("\ufffd") > max(8, len(text) // 10)
+
 
 RE_FENCE = re.compile(r"```[^\n]*\n.*?```|```.*?```", re.S)
 RE_INLINE_CODE = re.compile(r"`([^`\n]*)`")
@@ -223,6 +271,11 @@ class TTS:
         self.reload_count = 0
         self.restart_required = []
         self.config_stamp = self._stamp()
+        # Text normalisation (traditional -> simplified + pronunciation table);
+        # the tables themselves are hot-reloaded inside TextNorm.
+        self.norm = TextNorm(os.path.dirname(os.path.abspath(config_path))) if TextNorm else None
+        if self.norm is not None:
+            self.norm.configure(self.cfg)
 
     # -- config hot reload ------------------------------------------------
     def _stamp(self):
@@ -248,6 +301,8 @@ class TTS:
             for key in HOT_KEYS:
                 if key in fresh:
                     self.cfg[key] = fresh[key]
+            if self.norm is not None:
+                self.norm.configure(self.cfg)
             self.restart_required = [k for k in COLD_KEYS if self.cfg.get(k) != fresh.get(k)]
             self.reload_count += 1
             sys.stderr.write(
@@ -260,20 +315,36 @@ class TTS:
             )
 
     # -- text pipeline ----------------------------------------------------
+    def normalize_only(self, raw: str) -> dict:
+        """Traditional -> simplified and 多音字 corrections, without clipping."""
+        self._maybe_reload()  # /normalize is often the first call after a config edit
+        if self.norm is None:
+            return {"ok": True, "text": raw or "", "changed": False, "converted": 0,
+                    "phrases": 0, "pron": [], "language": ""}
+        info = self.norm.normalize(raw or "")
+        info["ok"] = True
+        info["language"] = (
+            preferred_language(raw or "", info["text"]) if info["text"].strip() else ""
+        )
+        return info
+
     def prepare(self, raw: str) -> str:
-        """Markdown-strip, then clip to the configured budget."""
-        text = (raw or "").strip()
+        """Markdown-strip, normalise (t2s + pronunciation), then clip."""
+        source = raw or ""
+        text = source.strip()
         if self.cfg.get("stripMarkdown", True):
             text = strip_markdown(text, skip_code=bool(self.cfg.get("skipCodeBlocks", True)))
+        if self.norm is not None:
+            text = self.norm.normalize(text)["text"]
         return clip_text(
             text,
             int(self.cfg.get("maxChars") or 0),
             float(self.cfg.get("clipAtSentenceRatio", 0.6)),
-            suffix=self._clip_suffix(text),
+            suffix=self._clip_suffix(preferred_language(source, text)),
             always=str(self.cfg.get("clipSuffixMode", "hard")).lower() == "always",
         )
 
-    def _clip_suffix(self, text: str) -> str:
+    def _clip_suffix(self, lang: str) -> str:
         """Spoken tail for a hard cut; accepts a string or a per-language map."""
         raw = self.cfg.get("clipSuffix")
         if not raw:
@@ -281,7 +352,6 @@ class TTS:
         if isinstance(raw, str):
             return raw
         if isinstance(raw, dict):
-            lang = guess_language(text)
             return raw.get(lang) or raw.get("default") or ""
         return ""
 
@@ -346,7 +416,8 @@ class TTS:
             self.prompts[path] = (stamp, VoiceClonePrompt.load(path))
         return self.prompts[path][1], name
 
-    def synth(self, text: str, voice: str | None = None, speed: float | None = None):
+    def synth(self, text: str, voice: str | None = None, speed: float | None = None,
+              language: str | None = None):
         """Return (wav_bytes, language, voice_name, audio_seconds)."""
         import soundfile as sf
 
@@ -355,7 +426,7 @@ class TTS:
         if len(text) < int(self.cfg.get("minChars", 2)):
             raise ValueError("text too short")
 
-        lang = guess_language(text)
+        lang = language or guess_language(text)
         with self.lock:
             model = self.ensure_model()
             prompt, voice_name = self._prompt(lang, voice)
@@ -400,7 +471,7 @@ class TTS:
         self._maybe_reload()
         voices = self.cfg.get("voices") or {}
         resolved = {lang: self._voice_path(name) is not None for lang, name in voices.items()}
-        return {
+        payload = {
             "ok": True,
             "model": self.cfg["model"],
             "device": self.cfg["device"],
@@ -423,6 +494,11 @@ class TTS:
             "configReloads": self.reload_count,
             "restartRequired": self.restart_required,
         }
+        if self.norm is not None:
+            payload.update(self.norm.report())
+        else:
+            payload["textNorm"] = "unavailable (text_norm.py missing)"
+        return payload
 
 
 # ---------------------------------------------------------------- http
@@ -479,6 +555,16 @@ def make_handler(tts: TTS):
                     self._json(200, tts.health())
                 except Exception as exc:
                     self._json(500, {"ok": False, "error": str(exc)})
+            elif self.path.startswith("/normalize"):
+                # GET /normalize?text=... : no GPU, handy for checking the tables.
+                query = parse_qs(urlparse(self.path).query)
+                text = (query.get("text") or [""])[0]
+                if self._reject_binary(text):
+                    return
+                try:
+                    self._json(200, tts.normalize_only(text))
+                except Exception as exc:
+                    self._json(500, {"ok": False, "error": str(exc)})
             elif self.path.startswith("/voices"):
                 tts._maybe_reload()
                 self._json(200, {
@@ -491,6 +577,32 @@ def make_handler(tts: TTS):
 
         def do_POST(self):
             path = self.path.split("?")[0]
+
+            if path.startswith("/shutdown"):
+                # Let another GPU tool (e.g. audio-lrc) take the whole card: the
+                # plugin re-spawns the bridge (≈7 s + model load) on the next
+                # synth, so this is safe to call at any time.
+                self._json(200, {"ok": True, "message": "bridge exiting"})
+                threading.Timer(0.3, lambda: os._exit(0)).start()
+                return
+
+            if path.startswith("/normalize"):
+                # Text-level only (no GPU): the whole answer is normalised here
+                # before the host splits it, so a word is never cut in half by a
+                # segment boundary and left unmatched.
+                try:
+                    payload = self._read_json()
+                except Exception as exc:
+                    self._json(400, {"ok": False, "error": "bad json: %s" % exc})
+                    return
+                try:
+                    raw = payload.get("text") or payload.get("input") or ""
+                    if self._reject_binary(raw):
+                        return
+                    self._json(200, tts.normalize_only(raw))
+                except Exception as exc:
+                    self._json(500, {"ok": False, "error": str(exc)})
+                return
 
             if path.startswith("/warmup"):
                 try:
@@ -515,6 +627,17 @@ def make_handler(tts: TTS):
             self._json(404, {"ok": False, "error": "not found"})
 
         # -- request handlers ---------------------------------------------
+        def _reject_binary(self, text: str) -> bool:
+            """400 instead of speaking binary garbage. Returns True when rejected."""
+            if not looks_binary_text(text):
+                return False
+            self._json(400, {
+                "ok": False,
+                "error": "text looks binary (control characters / U+FFFD); "
+                         "reading a .epub or another binary as text is the usual cause",
+            })
+            return True
+
         def _handle_synth(self):
             try:
                 payload = self._read_json()
@@ -522,7 +645,10 @@ def make_handler(tts: TTS):
                 self._json(400, {"ok": False, "error": "bad json: %s" % exc})
                 return
 
-            text = tts.prepare(payload.get("text") or "")
+            raw = payload.get("text") or ""
+            if self._reject_binary(raw):
+                return
+            text = tts.prepare(raw)
             speed = payload.get("speed")
             t0 = time.time()
             try:
@@ -530,6 +656,7 @@ def make_handler(tts: TTS):
                     text,
                     voice=payload.get("voice"),
                     speed=float(speed) if speed not in (None, "") else None,
+                    language=preferred_language(raw, text),
                 )
             except Exception as exc:
                 tts.load_error = str(exc)
@@ -565,7 +692,10 @@ def make_handler(tts: TTS):
             raw_voice = payload.get("voice")
             voice = raw_voice if raw_voice and tts._voice_path(raw_voice) else None
             speed = payload.get("speed")
-            text = tts.prepare(payload.get("input") or payload.get("text") or "")
+            raw = payload.get("input") or payload.get("text") or ""
+            if self._reject_binary(raw):
+                return
+            text = tts.prepare(raw)
 
             t0 = time.time()
             try:
@@ -573,6 +703,7 @@ def make_handler(tts: TTS):
                     text,
                     voice=voice,
                     speed=float(speed) if speed not in (None, "") else None,
+                    language=preferred_language(raw, text),
                 )
             except Exception as exc:
                 tts.load_error = str(exc)
